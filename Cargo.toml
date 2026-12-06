@@ -1,0 +1,21 @@
+[package]
+name = "livepc"
+version = "0.1.0"
+edition = "2021"
+description = "LIVEPC - PC optimizer and cleaner for Windows"
+
+[dependencies]
+eframe = "0.29"
+winreg = "0.52"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_SystemInformation"] }
+
+[build-dependencies]
+embed-manifest = "1.4"
+winresource = "0.1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

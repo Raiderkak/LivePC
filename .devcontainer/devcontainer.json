@@ -1,0 +1,13 @@
+{
+  "name": "LIVEPC (Rust, cross-check for Windows)",
+  "image": "mcr.microsoft.com/devcontainers/rust:1",
+  "postCreateCommand": "sudo apt-get update && sudo apt-get install -y mingw-w64 zip unzip && rustup target add x86_64-pc-windows-gnu",
+  "customizations": {
+    "vscode": {
+      "extensions": ["rust-lang.rust-analyzer"],
+      "settings": {
+        "rust-analyzer.cargo.target": "x86_64-pc-windows-gnu"
+      }
+    }
+  }
+}
