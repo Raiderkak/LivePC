@@ -318,11 +318,11 @@ impl App {
         page_header(
             ui,
             "Драйверы",
-            "Обновления только из официального Центра обновления Windows. Старые версии удаляются с бэкапом.",
+            "Обновления только из официального Центра обновления Windows. Перед установкой создаётся точка восстановления.",
         );
-
         intro_card(ui, "intro_drivers", help::INTRO_DRIVERS);
-        // ---- update card
+
+        // ---- updates
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
@@ -374,98 +374,92 @@ impl App {
                     });
                 }
             }
-        });
-        ui.add_space(6.0);
-        card(ui, |ui| {
-            desc_label(
-                ui,
-                "Центр обновления отдаёт только драйверы, которые производитель опубликовал в нём. Для игровых \
-                 видеокарт и чипсетов свежие версии часто выходят раньше на сайтах производителей - ставьте их оттуда. \
-                 Прошивки (BIOS/firmware) программа не ставит из соображений безопасности.",
-            );
-            ui.horizontal_wrapped(|ui| {
-                ui.hyperlink_to("NVIDIA", "https://www.nvidia.com/Download/index.aspx");
-                ui.hyperlink_to("AMD", "https://www.amd.com/en/support");
-                ui.hyperlink_to("Intel Driver & Support Assistant", "https://www.intel.com/content/www/us/en/support/detect.html");
-            });
-        });
-
-        // ---- old versions
-        section_title(ui, "Старые версии драйверов (Driver Store)");
-        card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    desc_label(
-                        ui,
-                        "После обновлений Windows хранит прежние версии. Находим дубликаты, у которых есть более новая версия. \
-                         Используемый драйвер Windows удалить не позволит.",
-                    );
-                });
-            });
+            ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 ui.add_enabled_ui(!self.busy, |ui| {
-                    if primary_button(ui, "Найти старые версии").clicked() {
-                        *cmd = Some(Cmd::DrvFindOld);
-                    }
-                    if danger_button(ui, "Удалить выбранные").clicked() {
-                        *cmd = Some(Cmd::DrvDeleteOld);
-                    }
                     if ui.button("Резервная копия всех драйверов").clicked() {
                         *cmd = Some(Cmd::DrvBackup);
                     }
                 });
+                ui.label(RichText::new("Видеокарты:").size(12.5).color(WEAK));
+                ui.hyperlink_to("NVIDIA", "https://www.nvidia.com/Download/index.aspx");
+                ui.hyperlink_to("AMD", "https://www.amd.com/en/support");
+                ui.hyperlink_to("Intel", "https://www.intel.com/content/www/us/en/support/detect.html");
             });
-            if self.drv_old_scanned && self.drv_old.is_empty() {
-                ui.label(RichText::new("Старых дубликатов нет.").color(GREEN));
-            }
-            if !self.drv_old.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Выбрать все").clicked() {
-                        self.drv_old_sel.iter_mut().for_each(|s| *s = true);
-                    }
-                    if ui.button("Снять выбор").clicked() {
-                        self.drv_old_sel.iter_mut().for_each(|s| *s = false);
-                    }
-                });
-                ui.separator();
-                for i in 0..self.drv_old.len() {
-                    let p = &self.drv_old[i];
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut self.drv_old_sel[i], "");
-                        ui.vertical(|ui| {
-                            ui.set_max_width(ui.available_width());
-                            ui.label(RichText::new(format!("{} · {}", p.provider, p.original)).strong());
-                            desc_label(
-                                ui,
-                                &format!("{} · версия {} от {} (новее есть: {}) · {}", p.class, p.version, p.date, p.newest, p.published),
-                            );
-                        });
-                    });
-                }
-            }
+            desc_label(
+                ui,
+                "Центр обновления отдаёт только то, что производитель выложил в него; свежие драйверы видеокарт часто выходят \
+                 раньше на сайтах производителей. Прошивки (BIOS) программа не ставит.",
+            );
         });
 
-        // ---- problems
+        // ---- old driver versions: just scan + delete, no list
+        section_title(ui, "Старые версии драйверов");
+        card(ui, |ui| {
+            desc_label(
+                ui,
+                "После обновлений Windows хранит прежние версии драйверов. Сканирование находит устаревшие копии, у которых \
+                 есть более новая; удаление освобождает место (каждая копия сначала сохраняется в бэкап).",
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled_ui(!self.busy, |ui| {
+                    if primary_button(ui, "Сканировать").clicked() {
+                        *cmd = Some(Cmd::DrvFindOld);
+                    }
+                    if danger_button(ui, "Удалить").clicked() {
+                        *cmd = Some(Cmd::DrvDeleteOld);
+                    }
+                });
+                if self.drv_old_scanned {
+                    if self.drv_old.is_empty() {
+                        ui.label(RichText::new("Старых копий не найдено").color(GREEN));
+                    } else {
+                        ui.label(
+                            RichText::new(format!("Найдено старых копий: {}", self.drv_old.len()))
+                                .strong()
+                                .color(ORANGE),
+                        );
+                    }
+                }
+            });
+        });
+    }
+
+    pub fn page_driver_list(&mut self, ui: &mut egui::Ui, cmd: Out) {
+        page_header(
+            ui,
+            "Список драйверов и устройств",
+            "Какие драйверы установлены и есть ли устройства, с которыми Windows сообщает об ошибке.",
+        );
+        card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled_ui(!self.busy, |ui| {
+                    if primary_button(ui, "Обновить список").clicked() {
+                        *cmd = Some(Cmd::DrvList);
+                    }
+                });
+                ui.checkbox(&mut self.drv_third_party_only, "Скрыть драйверы Microsoft");
+            });
+        });
+
         if !self.drv_problems.is_empty() {
             section_title(ui, "Устройства с ошибками");
             card(ui, |ui| {
                 for p in &self.drv_problems {
                     ui.label(RichText::new(p).color(RED));
                 }
-                desc_label(ui, "Код ошибки смотрите в диспетчере устройств; чаще всего помогает установка драйвера выше.");
+                desc_label(ui, "Код ошибки смотрите в диспетчере устройств; чаще всего помогает установка драйвера на вкладке «Драйверы».");
             });
         }
 
-        // ---- inventory
         section_title(ui, "Установленные драйверы");
         card(ui, |ui| {
-            ui.checkbox(&mut self.drv_third_party_only, "Скрыть драйверы Microsoft");
             if self.drv_installed.is_empty() {
-                desc_label(ui, "Нажмите «Проверить обновления», чтобы загрузить список.");
+                desc_label(ui, "Загружаю список... Если он пуст, нажмите «Обновить список».");
                 return;
             }
             let year_now = 1970 + (crate::sys::unix_secs() / 31_556_952) as i32;
-            egui::ScrollArea::vertical().max_height(320.0).id_source("drv_inventory").show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(560.0).id_source("drv_inventory").show(ui, |ui| {
                 egui::Grid::new("drv_grid").striped(true).num_columns(4).spacing([18.0, 6.0]).show(ui, |ui| {
                     for h in ["Устройство", "Производитель", "Версия", "Дата"] {
                         ui.label(RichText::new(h).color(WEAK).size(12.0));

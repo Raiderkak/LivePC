@@ -32,7 +32,7 @@ const CATS: [(&str, &[(Tab, &str)]); 5] = [
     ("Оптимизация", &[(Tab::Settings, "Службы и приватность"), (Tab::Startup, "Автозагрузка")]),
     ("Очистка", &[(Tab::Disk, "Диск"), (Tab::Registry, "Реестр")]),
     ("Программы", &[(Tab::Apps, "Приложения Windows"), (Tab::Programs, "Установленные программы")]),
-    ("Система", &[(Tab::Drivers, "Драйверы")]),
+    ("Система", &[(Tab::Drivers, "Драйверы"), (Tab::DriverList, "Список драйверов")]),
 ];
 
 impl eframe::App for App {
@@ -51,6 +51,9 @@ impl eframe::App for App {
         self.monitor_active.store(self.tab == Tab::Dashboard, std::sync::atomic::Ordering::Relaxed);
         if self.tab == Tab::Startup && !self.startup_scanned && !self.busy {
             cmd = Some(Cmd::StartupScan);
+        }
+        if self.tab == Tab::DriverList && !self.drv_list_requested && !self.busy {
+            cmd = Some(Cmd::DrvList);
         }
         if self.tab == Tab::Programs && !self.prog_scanned && !self.busy {
             cmd = Some(Cmd::ProgScan);
@@ -168,6 +171,7 @@ impl eframe::App for App {
                         Tab::Disk => self.page_disk(ui, &mut cmd),
                         Tab::Registry => self.page_registry(ui, &mut cmd),
                         Tab::Drivers => self.page_drivers(ui, &mut cmd),
+                        Tab::DriverList => self.page_driver_list(ui, &mut cmd),
                     }
                     ui.add_space(24.0);
                 });

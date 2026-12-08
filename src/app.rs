@@ -21,6 +21,7 @@ pub enum Tab {
     Apps,
     Programs,
     Startup,
+    DriverList,
     Disk,
     Registry,
     Drivers,
@@ -55,6 +56,7 @@ pub enum Cmd {
     DrvFindOld,
     DrvDeleteOld,
     DrvBackup,
+    DrvList,
     // dashboard / startup
     Goto(Tab),
     StartupScan,
@@ -62,6 +64,9 @@ pub enum Cmd {
     // programs / sensors / boot
     ProgScan,
     ProgUninstall(usize),
+    ProgForce(usize),
+    ProgForceFailed,
+    DismissFailed,
     LeftDelete,
     LeftSelect(bool),
     StoreRemove(usize),
@@ -87,6 +92,7 @@ pub enum Msg {
     Leftovers(String, Vec<programs::Leftover>),
     Boot(Result<Vec<boot::Boot>, String>),
     PawnIo(bool),
+    UninstallFailed(programs::Program),
     Done,
 }
 
@@ -147,6 +153,9 @@ pub struct App {
     pub boots: Vec<boot::Boot>,
     pub boot_err: Option<String>,
     pub boot_loaded: bool,
+    pub drv_list_requested: bool,
+    /// program whose normal uninstall failed: offers "force remove"
+    pub failed_prog: Option<programs::Program>,
     /// one-time offer to install the CPU-temperature driver
     pub first_run_prompt: bool,
     // common
@@ -213,6 +222,8 @@ impl App {
             boots: Vec::new(),
             boot_err: None,
             boot_loaded: false,
+            drv_list_requested: false,
+            failed_prog: None,
             first_run_prompt: crate::sensors::helper_path().is_some()
                 && !sys::service_exists("PawnIO")
                 && settings::get("pawnio_prompt").as_deref() != Some("never"),
@@ -275,16 +286,22 @@ impl App {
                     self.drv_problems = p;
                 }
                 Msg::DrvOld(v) => {
-                    self.drv_old_sel = vec![false; v.len()];
+                    self.drv_old_sel = vec![true; v.len()];
                     self.drv_old = v;
                     self.drv_old_scanned = true;
                 }
                 Msg::Startup(v) => self.startup = v,
                 Msg::Monitor(u) => self.dash.apply(u),
                 Msg::Programs(v) => {
+                    if let Some(f) = &self.failed_prog {
+                        if !v.iter().any(|x| x.key_path == f.key_path) {
+                            self.failed_prog = None; // it is gone now
+                        }
+                    }
                     self.programs = v;
                     self.prog_scanned = true;
                 }
+                Msg::UninstallFailed(p) => self.failed_prog = Some(p),
                 Msg::StoreApps(v) => self.store_apps = v,
                 Msg::Leftovers(name, v) => {
                     self.left_sel = vec![true; v.len()];
@@ -354,10 +371,40 @@ impl App {
         self.confirm = Some((text, cmd));
     }
 
+    /// Asks for confirmation, then destroys the program and everything connected to it.
+    fn force_program(&mut self, p: programs::Program, ctx: &egui::Context, confirmed: bool, again: Cmd) {
+        if let Err(e) = programs::can_force(&p) {
+            self.log.push(format!("«{}»: {e}", p.name));
+            return;
+        }
+        if !confirmed {
+            let text = format!(
+                "Принудительно удалить «{}»?\n\n\
+                 LIVEPC завершит процессы программы, удалит её службы, задачи планировщика, папки (включая ваши данные и \
+                 настройки в AppData), ярлыки и записи реестра. Записи реестра сохранятся в резервную копию, папки \
+                 восстановить будет нельзя.\n\n\
+                 Используйте это, только если обычное удаление не сработало. Продолжить?",
+                p.name
+            );
+            self.ask(text, again);
+            return;
+        }
+        self.failed_prog = None;
+        self.spawn(ctx, move |tx| {
+            let _ = tx.send(Msg::Status(format!("Принудительно удаляю: {}", p.name)));
+            let _ = tx.send(Msg::Log(format!("Принудительное удаление: {}...", p.name)));
+            for line in programs::force_remove(&p) {
+                let _ = tx.send(Msg::Log(line));
+            }
+            let _ = tx.send(Msg::Log("Принудительное удаление завершено.".into()));
+            let _ = tx.send(Msg::Programs(programs::scan()));
+        });
+    }
+
     pub fn handle(&mut self, cmd: Cmd, ctx: &egui::Context, confirmed: bool) {
         if self.busy && !matches!(cmd, Cmd::Toggle(..) | Cmd::SelectSafe | Cmd::ClearSel | Cmd::DiskSelectSafe
             | Cmd::DiskSelect(_) | Cmd::RegSelect(_) | Cmd::DrvSelectUpdates(_)
-            | Cmd::Goto(_) | Cmd::StartupToggle(..) | Cmd::LeftSelect(_)) {
+            | Cmd::Goto(_) | Cmd::StartupToggle(..) | Cmd::LeftSelect(_) | Cmd::DismissFailed) {
             self.log.push("Подождите, предыдущая операция ещё выполняется.".into());
             return;
         }
@@ -438,7 +485,8 @@ impl App {
                         std::thread::sleep(Duration::from_secs(1));
                     }
                     if programs::still_installed(&p) {
-                        let _ = tx.send(Msg::Log("  программа ещё в списке: удаление не завершено или отменено, остатки не ищем.".into()));
+                        let _ = tx.send(Msg::Log("  программа ещё в списке: удаление не завершено или отменено, остатки не ищем. Можно удалить принудительно.".into()));
+                        let _ = tx.send(Msg::UninstallFailed(p.clone()));
                     } else {
                         let left = programs::scan_leftovers(&p);
                         let _ = tx.send(Msg::Log(format!("  найдено остатков: {}", left.len())));
@@ -446,6 +494,16 @@ impl App {
                     }
                     let _ = tx.send(Msg::Programs(programs::scan()));
                 });
+            }
+            Cmd::ProgForce(i) => {
+                let p = self.programs[i].clone();
+                self.force_program(p, ctx, confirmed, Cmd::ProgForce(i));
+            }
+            Cmd::DismissFailed => self.failed_prog = None,
+            Cmd::ProgForceFailed => {
+                if let Some(p) = self.failed_prog.clone() {
+                    self.force_program(p, ctx, confirmed, Cmd::ProgForceFailed);
+                }
             }
             Cmd::LeftSelect(v) => self.left_sel.iter_mut().for_each(|s| *s = v),
             Cmd::LeftDelete => {
@@ -803,6 +861,14 @@ impl App {
                         let _ = tx.send(Msg::Log(line));
                     }
                     scan_driver_updates(tx);
+                });
+            }
+            Cmd::DrvList => {
+                self.drv_list_requested = true;
+                self.spawn(ctx, |tx| {
+                    let _ = tx.send(Msg::Status("Читаю список установленных драйверов...".into()));
+                    let (inst, probs) = drivers::installed();
+                    let _ = tx.send(Msg::DrvInstalled(inst, probs));
                 });
             }
             Cmd::DrvBackup => {

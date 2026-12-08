@@ -7,7 +7,7 @@ use eframe::egui::{self, Color32, RichText};
 use crate::app::{App, Cmd, Tab};
 use crate::boot;
 use crate::help;
-use crate::monitor::{kind_label, Temp};
+use crate::monitor::{Dash, Temp};
 use crate::sensors::Proc;
 use crate::startup::{Source, ORDER};
 use crate::theme::*;
@@ -79,20 +79,181 @@ fn metric_card(
     });
 }
 
-fn temp_tile(ui: &mut egui::Ui, t: &Temp) {
-    egui::Frame::none()
-        .fill(Color32::from_rgb(31, 36, 51))
-        .rounding(10.0)
-        .inner_margin(egui::Margin::same(12.0))
-        .show(ui, |ui| {
-            ui.set_width(190.0);
-            ui.horizontal(|ui| {
-                chip(ui, kind_label(&t.kind), kind_color(&t.kind));
-            });
-            ui.label(RichText::new(format!("{:.0} °C", t.value)).size(28.0).strong().color(temp_color(t.value)));
-            ui.label(RichText::new(shorten(&t.name, 64)).size(12.5));
-            ui.label(RichText::new(&t.source).size(11.0).color(WEAK));
+/// One component column: coloured title, big value, sub-title (hardware name) and a list of rows.
+struct InfoCard {
+    title: String,
+    subtitle: String,
+    color: Color32,
+    big: Option<(String, Color32)>,
+    rows: Vec<(String, String, Color32)>,
+}
+
+fn split_name(name: &str) -> (String, String) {
+    match name.split_once(" · ") {
+        Some((a, b)) => (a.to_string(), b.to_string()),
+        None => (name.to_string(), String::new()),
+    }
+}
+
+fn deg(v: f32) -> String {
+    format!("{:.0} °C", v)
+}
+
+fn info_card(ui: &mut egui::Ui, c: &InfoCard) {
+    card(ui, |ui| {
+        ui.horizontal(|ui| {
+            chip(ui, &c.title, c.color);
         });
+        match &c.big {
+            Some((txt, col)) => {
+                ui.label(RichText::new(txt).size(32.0).strong().color(*col));
+            }
+            None => {
+                ui.label(RichText::new("—").size(32.0).strong().color(WEAK));
+            }
+        }
+        if !c.subtitle.is_empty() {
+            ui.label(RichText::new(&c.subtitle).size(12.5).color(WEAK));
+        }
+        ui.add_space(4.0);
+        for (k, v, col) in &c.rows {
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(shorten(k, 28)).size(13.0));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(v).size(13.5).strong().color(*col));
+                });
+            });
+        }
+    });
+}
+
+/// Lays the cards out in columns (3 per row on wide windows, 2 on narrow ones), growing downwards.
+fn info_columns(ui: &mut egui::Ui, cards: Vec<InfoCard>) {
+    if cards.is_empty() {
+        return;
+    }
+    let per_row = if ui.available_width() < 760.0 { 2 } else { 3 };
+    for chunk in cards.chunks(per_row) {
+        ui.columns(per_row, |cols| {
+            for (i, c) in chunk.iter().enumerate() {
+                info_card(&mut cols[i], c);
+            }
+        });
+        ui.add_space(6.0);
+    }
+}
+
+fn build_cards(d: &Dash, temps: &[Temp], ram_pct: f32) -> Vec<InfoCard> {
+    let mut cards: Vec<InfoCard> = Vec::new();
+    let has = |kind: &str| temps.iter().any(|t| t.kind == kind);
+    let max_of = |kind: &str| temps.iter().filter(|t| t.kind == kind).map(|t| t.value).fold(f32::MIN, f32::max);
+    let big_for = |kind: &str| -> Option<(String, Color32)> {
+        if has(kind) {
+            let m = max_of(kind);
+            Some((deg(m), temp_color(m)))
+        } else {
+            None
+        }
+    };
+
+    // ---- processor
+    let mut rows: Vec<(String, String, Color32)> = Vec::new();
+    let mut sub = d.cpu_name.clone();
+    for t in temps.iter().filter(|t| t.kind == "CPU") {
+        let (s, hw) = split_name(&t.name);
+        if !hw.is_empty() {
+            sub = hw;
+        }
+        rows.push((s, deg(t.value), temp_color(t.value)));
+    }
+    if !has("CPU") {
+        rows.push(("Температура".into(), "нет данных".into(), WEAK));
+    }
+    if d.fast_seen {
+        rows.push(("Загрузка".into(), format!("{:.0}%", d.cpu), load_color(d.cpu)));
+    }
+    if let Some(w) = d.helper.as_ref().and_then(|h| h.cpu_power()) {
+        rows.push(("Потребление".into(), format!("{:.0} Вт", w), TEXT));
+    }
+    cards.push(InfoCard { title: "ПРОЦЕССОР".into(), subtitle: sub, color: kind_color("CPU"), big: big_for("CPU"), rows });
+
+    // ---- graphics card
+    let mut rows: Vec<(String, String, Color32)> = Vec::new();
+    let mut sub = d.gpu_display_name();
+    for t in temps.iter().filter(|t| t.kind == "GPU") {
+        let (s, hw) = split_name(&t.name);
+        if !hw.is_empty() {
+            sub = hw;
+        }
+        rows.push((s, deg(t.value), temp_color(t.value)));
+    }
+    if !has("GPU") {
+        rows.push(("Температура".into(), "нет данных".into(), WEAK));
+    }
+    if let Some(l) = d.gpu_load() {
+        rows.push(("Загрузка".into(), format!("{:.0}%", l), load_color(l)));
+    }
+    let vram = d.vram_text();
+    if !vram.is_empty() {
+        rows.push(("Видеопамять".into(), vram.replace(" видеопамяти", ""), TEXT));
+    }
+    if let Some(w) = d.helper.as_ref().and_then(|h| h.gpu_power()) {
+        rows.push(("Потребление".into(), format!("{:.0} Вт", w), TEXT));
+    }
+    cards.push(InfoCard { title: "ВИДЕОКАРТА".into(), subtitle: sub, color: kind_color("GPU"), big: big_for("GPU"), rows });
+
+    // ---- memory
+    let mut rows: Vec<(String, String, Color32)> = Vec::new();
+    for t in temps.iter().filter(|t| t.kind == "RAM") {
+        let (s, _) = split_name(&t.name);
+        rows.push((s, deg(t.value), temp_color(t.value)));
+    }
+    rows.push(("Занято".into(), format!("{:.1} / {:.1} ГБ", gb(d.ram_used), gb(d.ram_total)), TEXT));
+    rows.push(("Свободно".into(), format!("{:.1} ГБ", gb(d.ram_total.saturating_sub(d.ram_used))), TEXT));
+    cards.push(InfoCard {
+        title: "ОПЕРАТИВНАЯ ПАМЯТЬ".into(),
+        subtitle: String::new(),
+        color: kind_color("RAM"),
+        big: if has("RAM") { big_for("RAM") } else { Some((format!("{:.0}%", ram_pct), load_color(ram_pct))) },
+        rows,
+    });
+
+    // ---- motherboard / thermal zones
+    if has("Board") {
+        let rows = temps
+            .iter()
+            .filter(|t| t.kind == "Board")
+            .map(|t| (split_name(&t.name).0, deg(t.value), temp_color(t.value)))
+            .collect();
+        cards.push(InfoCard {
+            title: "ПЛАТА И ЗОНЫ".into(),
+            subtitle: String::new(),
+            color: kind_color("Board"),
+            big: big_for("Board"),
+            rows,
+        });
+    }
+
+    // ---- drives
+    if has("Disk") {
+        let disks: Vec<&Temp> = temps.iter().filter(|t| t.kind == "Disk").collect();
+        let rows = disks
+            .iter()
+            .map(|t| {
+                let (s, hw) = split_name(&t.name);
+                (if hw.is_empty() { s } else { hw }, deg(t.value), temp_color(t.value))
+            })
+            .collect();
+        cards.push(InfoCard {
+            title: "НАКОПИТЕЛИ".into(),
+            subtitle: format!("накопителей: {}", disks.len()),
+            color: kind_color("Disk"),
+            big: big_for("Disk"),
+            rows,
+        });
+    }
+    cards
 }
 
 enum Metric {
@@ -207,18 +368,21 @@ impl App {
             if !cores.is_empty() {
                 section_title(ui, "Ядра процессора");
                 card(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(14.0, 8.0);
-                        for (name, v) in &cores {
+                    let cols = ((ui.available_width() / 150.0) as usize).clamp(1, 8);
+                    egui::Grid::new("cores_grid").num_columns(cols).spacing([16.0, 10.0]).show(ui, |ui| {
+                        for (i, (name, v)) in cores.iter().enumerate() {
                             ui.vertical(|ui| {
                                 ui.label(RichText::new(format!("{name}  {:.0}%", v)).size(12.5));
                                 ui.add(
                                     egui::ProgressBar::new((v / 100.0).clamp(0.0, 1.0))
-                                        .desired_width(112.0)
+                                        .desired_width(120.0)
                                         .desired_height(8.0)
                                         .fill(load_color(*v)),
                                 );
                             });
+                            if (i + 1) % cols == 0 {
+                                ui.end_row();
+                            }
                         }
                     });
                 });
@@ -238,90 +402,103 @@ impl App {
             });
         }
 
-        // ---- temperatures
-        section_title(ui, "Температуры комплектующих");
+        // ---- components: one column per component (temperatures, load, power ...)
+        section_title(ui, "Комплектующие: температуры и состояние");
         let temps = d.temps();
         let sources = d.sources();
         let slow_seen = d.slow_seen || d.helper.is_some();
         let helper_on = d.helper.is_some();
         let pawnio = d.pawnio;
         let has_cpu_temp = temps.iter().any(|t| t.kind == "CPU");
-        card(ui, |ui| {
-            if temps.is_empty() {
-                let text = if slow_seen { "Датчики температуры не найдены." } else { "Опрашиваю датчики..." };
-                ui.label(RichText::new(text).color(WEAK));
-            } else {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
-                    for t in &temps {
-                        temp_tile(ui, t);
-                    }
-                });
-            }
-            if slow_seen && !has_cpu_temp {
-                ui.add_space(8.0);
-                if helper_on && !pawnio {
-                    ui.label(RichText::new("Нужен драйвер датчиков для процессора").strong().color(ORANGE));
-                    desc(
-                        ui,
-                        "Windows сама не отдаёт температуру процессора и платы: для этого нужен драйвер. Мы используем PawnIO - \
-                         подписанный open-source драйвер, который применяют популярные утилиты мониторинга. Устанавливается одной \
-                         кнопкой по вашему согласию, после этого перезапустите LIVEPC.",
-                    );
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add_enabled_ui(!self.busy, |ui| {
-                            if primary_button(ui, "Установить драйвер PawnIO").clicked() {
-                                *cmd = Some(Cmd::InstallPawnio);
-                            }
-                        });
-                        ui.hyperlink_to("Подробнее: pawnio.eu", "https://pawnio.eu");
-                    });
-                } else if helper_on && pawnio {
-                    desc(
-                        ui,
-                        "Драйвер PawnIO установлен, но температура процессора не пришла. Перезапустите LIVEPC. Если не помогло, \
-                         ваш процессор или материнская плата могут не поддерживаться.",
-                    );
-                } else {
-                    desc(
-                        ui,
-                        "Показаны только температуры, которые Windows отдаёт без драйверов (диски, ACPI-зоны, видеокарты NVIDIA). \
-                         Запустите LIVEPC вместе с папкой sensors, чтобы получить остальное.",
-                    );
-                }
-            }
-            if !sources.is_empty() {
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Источники:").size(12.0).color(WEAK));
-                    for s in &sources {
-                        chip(ui, s, WEAK);
-                    }
-                });
-            }
-        });
+        if !d.fast_seen && temps.is_empty() {
+            card(ui, |ui| {
+                ui.label(RichText::new("Опрашиваю датчики...").color(WEAK));
+            });
+        } else {
+            info_columns(ui, build_cards(d, &temps, ram_pct));
+        }
 
-        // ---- fans
+        if (slow_seen && !has_cpu_temp) || !sources.is_empty() {
+            card(ui, |ui| {
+                if slow_seen && !has_cpu_temp {
+                    if helper_on && !pawnio {
+                        ui.label(RichText::new("Нужен драйвер датчиков для процессора").strong().color(ORANGE));
+                        desc(
+                            ui,
+                            "Windows сама не отдаёт температуру процессора и платы: для этого нужен драйвер. Мы используем PawnIO - \
+                             подписанный open-source драйвер, который применяют популярные утилиты мониторинга. Устанавливается \
+                             одной кнопкой по вашему согласию, после этого перезапустите LIVEPC.",
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add_enabled_ui(!self.busy, |ui| {
+                                if primary_button(ui, "Установить драйвер PawnIO").clicked() {
+                                    *cmd = Some(Cmd::InstallPawnio);
+                                }
+                            });
+                            ui.hyperlink_to("Подробнее: pawnio.eu", "https://pawnio.eu");
+                        });
+                    } else if helper_on && pawnio {
+                        desc(
+                            ui,
+                            "Драйвер PawnIO установлен, но температура процессора не пришла. Перезапустите LIVEPC. Если не помогло, \
+                             ваш процессор или материнская плата могут не поддерживаться.",
+                        );
+                    } else {
+                        desc(
+                            ui,
+                            "Показаны только температуры, которые Windows отдаёт без драйверов (диски, ACPI-зоны, видеокарты NVIDIA). \
+                             Запустите LIVEPC вместе с папкой sensors, чтобы получить остальное.",
+                        );
+                    }
+                }
+                if !sources.is_empty() {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Источники:").size(12.0).color(WEAK));
+                        for s in &sources {
+                            chip(ui, s, WEAK);
+                        }
+                    });
+                }
+            });
+        }
+
+        // ---- fans: one column per fan controller
         if let Some(h) = &d.helper {
             let fans = h.fans();
             if !fans.is_empty() {
                 section_title(ui, "Вентиляторы");
-                card(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
-                        for (name, rpm) in &fans {
-                            egui::Frame::none()
-                                .fill(Color32::from_rgb(31, 36, 51))
-                                .rounding(10.0)
-                                .inner_margin(egui::Margin::same(12.0))
-                                .show(ui, |ui| {
-                                    ui.set_width(190.0);
-                                    ui.label(RichText::new(format!("{:.0} об/мин", rpm)).size(22.0).strong());
-                                    ui.label(RichText::new(shorten(name, 60)).size(12.5).color(WEAK));
-                                });
+                let mut groups: Vec<(String, Vec<(String, f32)>)> = Vec::new();
+                for (full, rpm) in &fans {
+                    let (name, hw) = split_name(full);
+                    match groups.iter_mut().find(|(g, _)| *g == hw) {
+                        Some((_, v)) => v.push((name, *rpm)),
+                        None => groups.push((hw, vec![(name, *rpm)])),
+                    }
+                }
+                let cards: Vec<InfoCard> = groups
+                    .into_iter()
+                    .map(|(hw, list)| {
+                        let top = list.iter().map(|(_, r)| *r).fold(0.0_f32, f32::max);
+                        InfoCard {
+                            title: "ВЕНТИЛЯТОРЫ".into(),
+                            subtitle: hw,
+                            color: GREEN,
+                            big: Some((format!("{:.0} об/мин", top), TEXT)),
+                            rows: list
+                                .into_iter()
+                                .map(|(n, r)| {
+                                    if r < 1.0 {
+                                        (n, "остановлен".to_string(), WEAK)
+                                    } else {
+                                        (n, format!("{:.0} об/мин", r), TEXT)
+                                    }
+                                })
+                                .collect(),
                         }
-                    });
-                });
+                    })
+                    .collect();
+                info_columns(ui, cards);
             }
         }
 

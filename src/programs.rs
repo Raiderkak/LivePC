@@ -306,3 +306,224 @@ pub fn remove_store(app: &StoreApp) -> String {
         Err(e) => format!("  ошибка запуска PowerShell: {e}"),
     }
 }
+
+// ------------------------------------------------------------ forced removal
+
+/// Components that other software or Windows depend on must never be force-removed.
+pub fn can_force(p: &Program) -> Result<(), String> {
+    let publisher = p.publisher.to_lowercase();
+    let name = p.name.to_lowercase();
+    for bad in ["microsoft", "nvidia", "advanced micro devices", "intel", "realtek"] {
+        if publisher.contains(bad) {
+            return Err(format!(
+                "принудительное удаление запрещено для компонентов издателя «{bad}»: они нужны системе и другим программам"
+            ));
+        }
+    }
+    for bad in ["visual c++", ".net", "windows", "driver", "драйвер"] {
+        if name.contains(bad) {
+            return Err(format!("принудительное удаление запрещено для «{}»: это системный компонент или драйвер", p.name));
+        }
+    }
+    if norm(&base_name(&p.name)).len() < 4 {
+        return Err("название слишком короткое, нельзя надёжно определить, что относится к программе".into());
+    }
+    Ok(())
+}
+
+/// Folders that belong to the program (install folder, uninstaller folder, name-matched app-data folders).
+fn force_dirs(p: &Program) -> Vec<String> {
+    let mut cands: Vec<String> = Vec::new();
+    let loc = p.location.trim().trim_matches('"');
+    if !loc.is_empty() {
+        cands.push(loc.to_string());
+    }
+    for cmd in [&p.uninstall, &p.quiet] {
+        if let Some(exe) = registry::target_exe(cmd) {
+            if let Some(parent) = Path::new(&exe).parent() {
+                cands.push(parent.display().to_string());
+            }
+        }
+    }
+    for l in scan_leftovers(p).into_iter().filter(|l| !l.is_reg) {
+        cands.push(l.path);
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for c in cands {
+        let cl = c.to_lowercase();
+        if cl.contains("\\common files") || cl.contains("\\windowsapps") {
+            continue; // shared by other programs
+        }
+        if Path::new(&c).is_dir() && is_safe_folder(&c) && seen.insert(cl) {
+            out.push(c);
+        }
+    }
+    out.sort_by_key(|d| d.len());
+    out
+}
+
+fn shortcut_items(target: &str) -> Vec<(String, bool)> {
+    // (path, is_dir)
+    let mut v = Vec::new();
+    let mut roots: Vec<(String, bool)> = Vec::new(); // (dir, folders allowed)
+    if let Ok(p) = std::env::var("ProgramData") {
+        roots.push((format!(r"{p}\Microsoft\Windows\Start Menu\Programs"), true));
+    }
+    if let Ok(p) = std::env::var("APPDATA") {
+        roots.push((format!(r"{p}\Microsoft\Windows\Start Menu\Programs"), true));
+    }
+    if let Ok(p) = std::env::var("PUBLIC") {
+        roots.push((format!(r"{p}\Desktop"), false));
+    }
+    if let Ok(p) = std::env::var("USERPROFILE") {
+        roots.push((format!(r"{p}\Desktop"), false));
+    }
+    for (root, dirs_ok) in roots {
+        let Ok(rd) = fs::read_dir(&root) else { continue };
+        for e in rd.flatten() {
+            let path = e.path();
+            let is_dir = path.is_dir();
+            let stem = if is_dir {
+                e.file_name().to_string_lossy().to_string()
+            } else {
+                let ext = path.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+                if ext != "lnk" && ext != "url" {
+                    continue;
+                }
+                path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()
+            };
+            let n = norm(&stem);
+            let hit = n == target || (target.len() >= 5 && n.starts_with(target));
+            if hit && (!is_dir || dirs_ok) {
+                v.push((path.display().to_string(), is_dir));
+            }
+        }
+    }
+    v
+}
+
+const FORCE_PS: &str = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$dirs = @(@@DIRS@@)
+$name = '@@NAME@@'
+function InDir($s) {
+  if (-not $s) { return $false }
+  foreach ($d in $dirs) { if (([string]$s).IndexOf($d, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true } }
+  return $false
+}
+# 1) processes started from the program folders
+Get-Process | Where-Object { InDir $_.Path } | ForEach-Object { 'PROC ' + $_.ProcessName; Stop-Process -Id $_.Id -Force }
+# 2) services whose executable is inside the program folders
+Get-CimInstance Win32_Service | Where-Object { InDir $_.PathName } | ForEach-Object {
+  'SVC ' + $_.Name; Stop-Service -Name $_.Name -Force; sc.exe delete $_.Name | Out-Null
+}
+# 3) scheduled tasks that run the program (or are named after it)
+Get-ScheduledTask | Where-Object {
+  $t = $_
+  ($t.TaskPath -notlike '\Microsoft\*') -and (
+    (@($t.Actions | Where-Object { InDir $_.Execute }).Count -gt 0) -or
+    ($name.Length -ge 5 -and (($t.TaskName -replace '[^\p{L}\p{N}]', '').ToLower()).Contains($name))
+  )
+} | ForEach-Object { 'TASK ' + $_.TaskName; Unregister-ScheduledTask -TaskName $_.TaskName -TaskPath $_.TaskPath -Confirm:$false }
+'END'
+"#;
+
+fn target_id(t: &Target) -> String {
+    match t {
+        Target::Value { hive, path, name } => format!("v|{}|{}|{}", sys::hive_name(*hive), path.to_lowercase(), name.to_lowercase()),
+        Target::Key { hive, path } => format!("k|{}|{}", sys::hive_name(*hive), path.to_lowercase()),
+        Target::ClearValues { hive, path } => format!("c|{}|{}", sys::hive_name(*hive), path.to_lowercase()),
+    }
+}
+
+/// Destroys the program and everything connected to it. Returns log lines.
+pub fn force_remove(p: &Program) -> Vec<String> {
+    let mut log = Vec::new();
+    let target = norm(&base_name(&p.name));
+    let dirs = force_dirs(p);
+    log.push(format!("  папок программы найдено: {}", dirs.len()));
+
+    // 1-3) processes, services, scheduled tasks
+    let dir_list = dirs.iter().map(|d| format!("'{}'", d.replace('\'', "''"))).collect::<Vec<_>>().join(",");
+    let name_arg = if target.len() >= 5 { target.replace('\'', "") } else { String::new() };
+    let script = FORCE_PS.replace("@@DIRS@@", &dir_list).replace("@@NAME@@", &name_arg);
+    match sys::ps(&script) {
+        Ok(out) => {
+            for l in out.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                if let Some(r) = l.strip_prefix("PROC ") {
+                    log.push(format!("  завершён процесс: {r}"));
+                } else if let Some(r) = l.strip_prefix("SVC ") {
+                    log.push(format!("  удалена служба: {r}"));
+                } else if let Some(r) = l.strip_prefix("TASK ") {
+                    log.push(format!("  удалена задача планировщика: {r}"));
+                }
+            }
+        }
+        Err(e) => log.push(format!("  не удалось завершить процессы и службы: {e}")),
+    }
+
+    // 4) folders (second attempt takes ownership first)
+    for d in &dirs {
+        if !Path::new(d).exists() {
+            continue;
+        }
+        let mut ok = fs::remove_dir_all(d).is_ok();
+        if !ok {
+            let _ = sys::run("takeown.exe", &["/f", d, "/r", "/d", "Y"]);
+            let _ = sys::run("icacls.exe", &[d, "/grant", "*S-1-5-32-544:F", "/t", "/c", "/q"]);
+            ok = fs::remove_dir_all(d).is_ok();
+        }
+        if ok {
+            log.push(format!("  папка удалена: {d}"));
+        } else {
+            log.push(format!("  папку не удалось удалить (используется системой): {d}. Перезагрузите ПК и повторите."));
+        }
+    }
+
+    // 5) shortcuts
+    for (path, is_dir) in shortcut_items(&target) {
+        let ok = if is_dir { fs::remove_dir_all(&path).is_ok() } else { fs::remove_file(&path).is_ok() };
+        log.push(if ok { format!("  ярлык удалён: {path}") } else { format!("  ярлык не удалён: {path}") });
+    }
+
+    // 6) registry: the uninstall entry, name-matched keys and every entry that pointed into the removed folders
+    let mut issues: Vec<Issue> = vec![Issue {
+        category: "Остатки программ",
+        title: p.name.clone(),
+        detail: String::new(),
+        target: Target::Key { hive: p.hive, path: p.key_path.clone() },
+    }];
+    for l in scan_leftovers(p).into_iter().filter(|l| l.is_reg) {
+        issues.push(Issue {
+            category: "Остатки программ",
+            title: l.path.clone(),
+            detail: String::new(),
+            target: Target::Key { hive: l.hive, path: l.path },
+        });
+    }
+    let dl: Vec<String> = dirs.iter().map(|d| d.to_lowercase()).collect();
+    if !dl.is_empty() {
+        for it in registry::scan() {
+            if it.category == registry::CAT_HISTORY {
+                continue;
+            }
+            let hay = format!("{} {}", it.title, it.detail).to_lowercase();
+            if dl.iter().any(|d| hay.contains(d)) {
+                issues.push(it);
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    issues.retain(|i| seen.insert(target_id(&i.target)));
+    match registry::clean(&issues) {
+        Ok(rep) => {
+            log.push(format!("  записей реестра удалено: {} (резервная копия: {})", rep.deleted, rep.backup_dir));
+            for f in rep.failed {
+                log.push(format!("  не удалось: {f}"));
+            }
+        }
+        Err(e) => log.push(format!("  реестр: {e}")),
+    }
+    log
+}

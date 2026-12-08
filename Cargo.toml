@@ -3,6 +3,7 @@ name = "livepc"
 version = "0.1.0"
 edition = "2021"
 description = "LIVEPC - PC optimizer and cleaner for Windows"
+license = "MIT"
 
 [dependencies]
 eframe = "0.29"

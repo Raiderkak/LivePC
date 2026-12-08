@@ -30,6 +30,36 @@ impl App {
         );
         intro_card(ui, "intro_programs", help::INTRO_PROGRAMS);
 
+        // ---------------------------------------------------- normal uninstall failed -> offer force removal
+        if let Some(f) = &self.failed_prog {
+            egui::Frame::none()
+                .fill(RED.gamma_multiply(0.12))
+                .rounding(12.0)
+                .stroke(egui::Stroke::new(1.0, RED.gamma_multiply(0.5)))
+                .inner_margin(egui::Margin::same(14.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new(format!("Не удалось удалить «{}»", f.name)).strong().color(RED));
+                    desc(
+                        ui,
+                        "Штатная программа удаления не справилась или была отменена. Можно удалить программу принудительно: \
+                         LIVEPC завершит её процессы, удалит службы, задачи, папки (вместе с вашими данными в AppData), \
+                         ярлыки и записи реестра.",
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add_enabled_ui(!self.busy, |ui| {
+                            if danger_button(ui, "Удалить принудительно").clicked() {
+                                *cmd = Some(Cmd::ProgForceFailed);
+                            }
+                        });
+                        if ui.button("Закрыть").clicked() {
+                            *cmd = Some(Cmd::DismissFailed);
+                        }
+                    });
+                });
+            ui.add_space(8.0);
+        }
+
         // ---------------------------------------------------- controls
         card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -130,7 +160,7 @@ impl App {
                     let p = &self.programs[i];
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
-                            ui.set_max_width((ui.available_width() - 110.0).max(140.0));
+                            ui.set_max_width((ui.available_width() - 250.0).max(140.0));
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(RichText::new(&p.name).strong());
                                 if p.hidden {
@@ -156,6 +186,13 @@ impl App {
                             ui.add_enabled_ui(!busy, |ui| {
                                 if danger_button(ui, "Удалить").clicked() {
                                     *cmd = Some(Cmd::ProgUninstall(i));
+                                }
+                                if ui
+                                    .add(egui::Button::new(RichText::new("Принудительно").size(12.5).color(ORANGE)))
+                                    .on_hover_text("Если обычное удаление не работает: уничтожить программу и все её следы")
+                                    .clicked()
+                                {
+                                    *cmd = Some(Cmd::ProgForce(i));
                                 }
                             });
                         });
