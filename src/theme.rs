@@ -300,3 +300,135 @@ pub fn sparkline(ui: &mut egui::Ui, width: f32, height: f32, data: &std::collect
         .collect();
     ui.painter().add(egui::Shape::line(pts, Stroke::new(1.8, color)));
 }
+
+// ------------------------------------------------------------ category navigation & help widgets
+
+use std::collections::HashSet;
+
+/// Category row of the sidebar. `expandable` categories show a chevron; single-page ones do not.
+pub fn nav_header(ui: &mut egui::Ui, label: &str, open: bool, active: bool, expandable: bool) -> egui::Response {
+    let size = Vec2::new(ui.available_width(), 40.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let highlight = active && !expandable;
+        let bg = if highlight {
+            ACCENT.gamma_multiply(0.20)
+        } else if resp.hovered() || (active && expandable) {
+            Color32::from_rgb(30, 35, 50)
+        } else {
+            Color32::TRANSPARENT
+        };
+        ui.painter().rect_filled(rect, 9.0, bg);
+        if highlight {
+            let bar = egui::Rect::from_min_size(rect.left_center() - Vec2::new(0.0, 9.0), Vec2::new(3.0, 18.0));
+            ui.painter().rect_filled(bar, 2.0, ACCENT);
+        }
+        let color = if highlight {
+            Color32::WHITE
+        } else if active || resp.hovered() {
+            TEXT
+        } else {
+            WEAK
+        };
+        ui.painter().text(
+            rect.left_center() + Vec2::new(16.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(15.0),
+            color,
+        );
+        if expandable {
+            let c = rect.right_center() - Vec2::new(18.0, 0.0);
+            let pts = if open {
+                vec![c + Vec2::new(-5.0, -2.5), c + Vec2::new(0.0, 3.0), c + Vec2::new(5.0, -2.5)]
+            } else {
+                vec![c + Vec2::new(-2.5, -5.0), c + Vec2::new(3.0, 0.0), c + Vec2::new(-2.5, 5.0)]
+            };
+            ui.painter().add(egui::Shape::line(pts, Stroke::new(1.8, color)));
+        }
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Indented entry shown under an opened category.
+pub fn sub_item(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
+    let size = Vec2::new(ui.available_width(), 34.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let bg = if selected {
+            ACCENT.gamma_multiply(0.20)
+        } else if resp.hovered() {
+            Color32::from_rgb(30, 35, 50)
+        } else {
+            Color32::TRANSPARENT
+        };
+        ui.painter().rect_filled(rect, 8.0, bg);
+        let dot_color = if selected { ACCENT } else { Color32::from_rgb(70, 78, 102) };
+        ui.painter().circle_filled(rect.left_center() + Vec2::new(22.0, 0.0), 3.0, dot_color);
+        let color = if selected {
+            Color32::WHITE
+        } else if resp.hovered() {
+            TEXT
+        } else {
+            WEAK
+        };
+        ui.painter().text(
+            rect.left_center() + Vec2::new(36.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(14.0),
+            color,
+        );
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Small round "?" button; toggles the explanation identified by `key`.
+pub fn help_button(ui: &mut egui::Ui, open: &mut HashSet<String>, key: &str) {
+    let is_open = open.contains(key);
+    let (fill, text) = if is_open { (ACCENT, Color32::WHITE) } else { (ACCENT.gamma_multiply(0.18), ACCENT) };
+    let r = ui.add(
+        egui::Button::new(RichText::new("?").size(12.0).strong().color(text))
+            .fill(fill)
+            .rounding(10.0)
+            .min_size(Vec2::new(22.0, 20.0)),
+    );
+    if r.on_hover_text("Простыми словами: что это и стоит ли включать").clicked() {
+        if is_open {
+            open.remove(key);
+        } else {
+            open.insert(key.to_string());
+        }
+    }
+}
+
+pub fn help_box(ui: &mut egui::Ui, text: &str) {
+    egui::Frame::none()
+        .fill(ACCENT.gamma_multiply(0.10))
+        .rounding(8.0)
+        .stroke(Stroke::new(1.0, ACCENT.gamma_multiply(0.30)))
+        .inner_margin(Margin::same(10.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(text).size(13.0));
+        });
+}
+
+/// Collapsible "what is this tab" card at the top of a page.
+pub fn intro_card(ui: &mut egui::Ui, id: &str, text: &str) {
+    egui::Frame::none()
+        .fill(ACCENT.gamma_multiply(0.10))
+        .rounding(12.0)
+        .stroke(Stroke::new(1.0, ACCENT.gamma_multiply(0.35)))
+        .inner_margin(Margin::same(14.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::CollapsingHeader::new(RichText::new("Что это и как пользоваться").strong().color(ACCENT))
+                .id_source(id)
+                .default_open(true)
+                .show(ui, |ui| {
+                    ui.label(RichText::new(text).size(13.5));
+                });
+        });
+    ui.add_space(8.0);
+}

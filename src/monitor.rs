@@ -22,6 +22,7 @@ use windows_sys::Win32::System::Threading::GetSystemTimes;
 use winreg::enums::*;
 
 use crate::app::Msg;
+use crate::sensors::Frame;
 use crate::sys::{self, Hive};
 
 pub const HIST: usize = 90;
@@ -48,6 +49,9 @@ pub enum Update {
     Fast { cpu: f32, ram_used: u64, ram_total: u64, uptime_secs: u64 },
     Nvidia(Vec<GpuInfo>),
     Slow { gpu3d: Option<f32>, temps: Vec<Temp>, disks: Option<Vec<Temp>> },
+    /// Frame from the LibreHardwareMonitor-based helper
+    Helper(Frame),
+    HelperMissing,
 }
 
 pub fn kind_label(kind: &str) -> &'static str {
@@ -90,6 +94,9 @@ pub struct Dash {
     pub disk_temps: Vec<Temp>,
     pub fast_seen: bool,
     pub slow_seen: bool,
+    pub helper: Option<Frame>,
+    pub helper_missing: bool,
+    pub pawnio: bool,
 }
 
 fn push(h: &mut VecDeque<f32>, v: f32) {
@@ -117,6 +124,9 @@ impl Dash {
             disk_temps: Vec::new(),
             fast_seen: false,
             slow_seen: false,
+            helper: None,
+            helper_missing: false,
+            pawnio: sys::service_exists("PawnIO"),
         }
     }
 
@@ -134,6 +144,11 @@ impl Dash {
                 push(&mut self.gpu_hist, g);
                 self.fast_seen = true;
             }
+            Update::Helper(f) => {
+                self.helper = Some(f);
+                self.helper_missing = false;
+            }
+            Update::HelperMissing => self.helper_missing = true,
             Update::Nvidia(v) => self.nvidia = v,
             Update::Slow { gpu3d, temps, disks } => {
                 if gpu3d.is_some() {
@@ -149,18 +164,26 @@ impl Dash {
     }
 
     pub fn gpu_load(&self) -> Option<f32> {
-        self.nvidia.first().and_then(|g| g.load).or(self.gpu3d)
+        self.helper
+            .as_ref()
+            .and_then(|h| h.gpu_load())
+            .or_else(|| self.nvidia.first().and_then(|g| g.load))
+            .or(self.gpu3d)
     }
 
     pub fn gpu_display_name(&self) -> String {
-        self.nvidia
-            .first()
-            .map(|g| g.name.clone())
+        self.helper
+            .as_ref()
+            .and_then(|h| h.gpu_name())
+            .or_else(|| self.nvidia.first().map(|g| g.name.clone()))
             .or_else(|| self.gpu_names.first().cloned())
             .unwrap_or_else(|| "Видеокарта".into())
     }
 
     pub fn vram_text(&self) -> String {
+        if let Some(t) = self.helper.as_ref().and_then(|h| h.vram_text()) {
+            return t;
+        }
         match self.nvidia.first() {
             Some(GpuInfo { mem_used_mb: Some(u), mem_total_mb: Some(t), .. }) => {
                 format!("{:.1} / {:.1} ГБ видеопамяти", u / 1024.0, t / 1024.0)
@@ -171,7 +194,8 @@ impl Dash {
 
     /// Final list of temperature tiles, best source first, sorted by component.
     pub fn temps(&self) -> Vec<Temp> {
-        let mut v = self.sensor_temps.clone();
+        let helper_temps = self.helper.as_ref().map(|h| h.temps()).unwrap_or_default();
+        let mut v = if helper_temps.is_empty() { self.sensor_temps.clone() } else { helper_temps };
         if !v.iter().any(|t| t.kind == "GPU") {
             for g in &self.nvidia {
                 if let Some(t) = g.temp {
@@ -432,13 +456,17 @@ fn parse_slow(out: &str) -> (Option<f32>, Vec<Temp>, Option<Vec<Temp>>) {
 // ------------------------------------------------------------ sampler threads
 
 pub fn start(tx: Sender<Msg>, ctx: egui::Context, active: Arc<AtomicBool>) {
+    // sensor helper (LibreHardwareMonitorLib): temperatures, fans, per-core load, per-process usage
+    crate::sensors::start(tx.clone(), ctx.clone(), active.clone());
+    let has_helper = crate::sensors::helper_path().is_some();
+
     // fast loop: CPU / RAM / uptime every second, NVIDIA every 2 s
     {
         let tx = tx.clone();
         let ctx = ctx.clone();
         let active = active.clone();
         std::thread::spawn(move || {
-            let nv = find_nvidia_smi();
+            let nv = if has_helper { None } else { find_nvidia_smi() };
             let mut prev = cpu_times();
             let mut tick = 0u64;
             loop {
@@ -473,7 +501,10 @@ pub fn start(tx: Sender<Msg>, ctx: egui::Context, active: Arc<AtomicBool>) {
             }
         });
     }
-    // slow loop: one PowerShell query every 5 s (disk temperatures every 30 s)
+    // slow loop (fallback only, when the helper is not present): one PowerShell query every 5 s
+    if has_helper {
+        return;
+    }
     std::thread::spawn(move || {
         let has_nvidia = find_nvidia_smi().is_some();
         let mut run = 0u64;

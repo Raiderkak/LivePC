@@ -1,6 +1,15 @@
 # LIVEPC
 
-Оптимизатор и чистильщик Windows: приватность, автозагрузка, очистка диска, реестр, драйверы, мониторинг.
+Оптимизатор и чистильщик Windows: службы и приватность, автозагрузка и время запуска, очистка диска и реестра,
+удаление программ с остатками, драйверы, мониторинг (нагрузка, температуры, вентиляторы).
 
-Сборка: `cargo build --release` (Windows + Visual Studio C++ Build Tools) -> `target/release/livepc.exe`.
-Автосборка: GitHub Actions (вкладка Actions -> Build LIVEPC -> Artifacts).
+## Что в архиве сборки
+- `livepc.exe` - основная программа (запрашивает права администратора).
+- `sensors\` - компонент датчиков (LibreHardwareMonitorLib). Держите папку рядом с exe.
+
+## Температура процессора
+Windows сама её не отдаёт. LIVEPC предложит установить подписанный драйвер PawnIO (по вашему согласию).
+
+## Сборка
+GitHub Actions собирает всё автоматически (вкладка Actions -> Build LIVEPC -> Artifacts).
+Локально: `dotnet build sensors/LivePcSensors.csproj -c Release -o dist/sensors`, затем `cargo build --release`.

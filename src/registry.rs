@@ -244,8 +244,17 @@ fn scan_history(out: &mut Vec<Issue>) {
 fn backup_key(t: &Target) -> String {
     let (hive, path) = match t {
         Target::Value { hive, path, .. } | Target::ClearValues { hive, path } => (*hive, path.as_str()),
-        // deleting a subkey: back up its parent so the subkey is included
-        Target::Key { hive, path } => (*hive, path.rsplit_once('\\').map(|(p, _)| p).unwrap_or(path)),
+        // deleting a subkey: Uninstall / App Paths entries are backed up via their (small) parent key,
+        // everything else (e.g. HKLM\SOFTWARE\<program>) via the key itself - never the huge SOFTWARE hive
+        Target::Key { hive, path } => {
+            let parent = path.rsplit_once('\\').map(|(p, _)| p).unwrap_or(path);
+            let pl = parent.to_lowercase();
+            if pl.ends_with("\\uninstall") || pl.ends_with("\\app paths") {
+                (*hive, parent)
+            } else {
+                (*hive, path.as_str())
+            }
+        }
     };
     format!("{}\\{}", sys::hive_name(hive), path)
 }

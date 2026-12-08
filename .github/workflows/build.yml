@@ -19,18 +19,36 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build (release)
+      # 1) sensor helper (C#, .NET Framework 4.8 - nothing to install for users)
+      - name: Build sensor helper (LibreHardwareMonitorLib)
+        run: dotnet build sensors/LivePcSensors.csproj -c Release -o dist/sensors
+
+      # 2) the app itself
+      - name: Build LIVEPC (release)
         run: cargo build --release
 
-      - name: Upload exe as artifact
+      # 3) package: livepc.exe + sensors folder
+      - name: Package
+        shell: pwsh
+        run: |
+          Copy-Item target/release/livepc.exe dist/livepc.exe
+          Remove-Item dist/sensors/*.pdb -ErrorAction SilentlyContinue
+          Get-ChildItem dist -Recurse | Select-Object FullName, Length
+
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: LIVEPC
-          path: target/release/livepc.exe
+          path: dist
 
-      # Tag a version (git tag v0.1.0 && git push --tags) to get a GitHub Release with the exe attached
+      # Tag a version (git tag v0.2.0 && git push --tags) to get a GitHub Release with a zip attached
+      - name: Zip for release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: Compress-Archive -Path dist/* -DestinationPath LIVEPC.zip
+
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: target/release/livepc.exe
+          files: LIVEPC.zip

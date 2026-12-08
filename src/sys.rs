@@ -194,3 +194,32 @@ pub fn restore_point(desc: &str) -> Result<(), String> {
     );
     run("powershell.exe", &["-NoProfile", "-Command", &script]).map(|_| ())
 }
+
+// ---------------------------------------------------------------- more helpers
+
+use windows_sys::Win32::Foundation::SYSTEMTIME;
+use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+
+/// Local date/time as "dd.mm.yyyy hh:mm".
+pub fn local_time_string() -> String {
+    unsafe {
+        let mut st: SYSTEMTIME = std::mem::zeroed();
+        GetLocalTime(&mut st);
+        format!("{:02}.{:02}.{} {:02}:{:02}", st.wDay, st.wMonth, st.wYear, st.wHour, st.wMinute)
+    }
+}
+
+/// Runs a full command line exactly as written in the registry (quotes and arguments included)
+/// through `cmd /S /C` and waits for it to finish. Returns the exit code.
+pub fn run_cmdline(cmdline: &str) -> Result<i32, String> {
+    let status = Command::new("cmd.exe")
+        .raw_arg(format!("/S /C \"{cmdline}\""))
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|e| format!("cmd.exe: {e}"))?;
+    Ok(status.code().unwrap_or(-1))
+}
+
+pub fn service_exists(name: &str) -> bool {
+    svc_start(name).is_some()
+}

@@ -2,12 +2,18 @@
 
 mod app;
 mod apps;
+mod boot;
 mod cleaner;
 mod drivers;
+mod help;
 mod monitor;
 mod pages;
 mod pages_extra;
+mod pages_programs;
+mod programs;
 mod registry;
+mod sensors;
+mod settings;
 mod startup;
 mod sys;
 mod theme;
@@ -20,14 +26,13 @@ use eframe::egui::{self, Margin, RichText};
 use app::{request_apps_refresh, App, Cmd, Tab};
 use theme::*;
 
-const NAV: [(Tab, &str); 7] = [
-    (Tab::Dashboard, "Обзор"),
-    (Tab::Settings, "Настройки"),
-    (Tab::Apps, "Приложения"),
-    (Tab::Startup, "Автозагрузка"),
-    (Tab::Disk, "Очистка диска"),
-    (Tab::Registry, "Реестр"),
-    (Tab::Drivers, "Драйверы"),
+/// Sidebar categories. A category with several pages expands downwards when clicked.
+const CATS: [(&str, &[(Tab, &str)]); 5] = [
+    ("Обзор", &[(Tab::Dashboard, "Обзор")]),
+    ("Оптимизация", &[(Tab::Settings, "Службы и приватность"), (Tab::Startup, "Автозагрузка")]),
+    ("Очистка", &[(Tab::Disk, "Диск"), (Tab::Registry, "Реестр")]),
+    ("Программы", &[(Tab::Apps, "Приложения Windows"), (Tab::Programs, "Установленные программы")]),
+    ("Система", &[(Tab::Drivers, "Драйверы")]),
 ];
 
 impl eframe::App for App {
@@ -47,10 +52,23 @@ impl eframe::App for App {
         if self.tab == Tab::Startup && !self.startup_scanned && !self.busy {
             cmd = Some(Cmd::StartupScan);
         }
+        if self.tab == Tab::Programs && !self.prog_scanned && !self.busy {
+            cmd = Some(Cmd::ProgScan);
+        }
+        // open the category of the active page when the page was changed from elsewhere (e.g. quick actions)
+        let last_tab: Tab = ctx.data_mut(|d| d.get_temp(egui::Id::new("last_tab"))).unwrap_or(self.tab);
+        if last_tab != self.tab {
+            for (ci, (_, items)) in CATS.iter().enumerate() {
+                if items.len() > 1 && items.iter().any(|(t, _)| *t == self.tab) {
+                    self.open_cats[ci] = true;
+                }
+            }
+        }
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("last_tab"), self.tab));
 
         // ------------------------------------------------ sidebar
         egui::SidePanel::left("nav")
-            .exact_width(220.0)
+            .exact_width(236.0)
             .resizable(false)
             .frame(egui::Frame::none().fill(SIDEBAR).inner_margin(Margin::symmetric(12.0, 18.0)))
             .show(ctx, |ui| {
@@ -65,9 +83,23 @@ impl eframe::App for App {
                     ui.label(RichText::new("оптимизация и чистка Windows").size(11.5).color(WEAK));
                 });
                 ui.add_space(18.0);
-                for (tab, label) in NAV {
-                    if nav_item(ui, label, self.tab == tab).clicked() {
-                        self.tab = tab;
+                for (ci, (title, items)) in CATS.iter().enumerate() {
+                    let active = items.iter().any(|(t, _)| *t == self.tab);
+                    if items.len() == 1 {
+                        if nav_header(ui, title, false, active, false).clicked() {
+                            self.tab = items[0].0;
+                        }
+                    } else {
+                        if nav_header(ui, title, self.open_cats[ci], active, true).clicked() {
+                            self.open_cats[ci] = !self.open_cats[ci];
+                        }
+                        if self.open_cats[ci] {
+                            for (t, label) in items.iter() {
+                                if sub_item(ui, label, self.tab == *t).clicked() {
+                                    self.tab = *t;
+                                }
+                            }
+                        }
                     }
                     ui.add_space(2.0);
                 }
@@ -130,6 +162,7 @@ impl eframe::App for App {
                     match self.tab {
                         Tab::Dashboard => self.page_dashboard(ui, &mut cmd),
                         Tab::Startup => self.page_startup(ui, &mut cmd),
+                        Tab::Programs => self.page_programs(ui, &mut cmd),
                         Tab::Settings => self.page_settings(ui, &mut cmd),
                         Tab::Apps => self.page_apps(ui, &mut cmd),
                         Tab::Disk => self.page_disk(ui, &mut cmd),
@@ -164,6 +197,53 @@ impl eframe::App for App {
                 Some(true) => self.handle(pending, ctx, true),
                 Some(false) => {}
                 None => self.confirm = Some((text, pending)),
+            }
+        }
+
+        // one-time offer to install the CPU-temperature driver
+        if self.first_run_prompt && self.confirm.is_none() {
+            let mut choice = 0u8; // 1 = install, 2 = later, 3 = never ask again
+            let busy = self.busy;
+            egui::Window::new("Температура процессора")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_max_width(480.0);
+                    ui.label(
+                        "Windows сама не отдаёт температуру процессора. Для неё нужен небольшой подписанный драйвер PawnIO \
+                         (его используют популярные программы мониторинга).\n\n\
+                         Он ставится одной кнопкой: сначала через winget, а если его нет, скачивается официальный установщик \
+                         автора и проверяется его подпись. Без драйвера всё остальное работает: видеокарта, диски, \
+                         вентиляторы, нагрузка и процессы.\n\n\
+                         Драйвер можно удалить позже через «Приложения и возможности». После установки перезапустите LIVEPC.",
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add_enabled_ui(!busy, |ui| {
+                            if primary_button(ui, "Установить драйвер").clicked() {
+                                choice = 1;
+                            }
+                        });
+                        if ui.button("Позже").clicked() {
+                            choice = 2;
+                        }
+                        if ui.button("Больше не спрашивать").clicked() {
+                            choice = 3;
+                        }
+                    });
+                });
+            match choice {
+                1 => {
+                    self.first_run_prompt = false;
+                    self.handle(Cmd::InstallPawnio, ctx, true);
+                }
+                2 => self.first_run_prompt = false,
+                3 => {
+                    settings::set("pawnio_prompt", "never");
+                    self.first_run_prompt = false;
+                }
+                _ => {}
             }
         }
 

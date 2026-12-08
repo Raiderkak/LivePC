@@ -7,16 +7,19 @@ use eframe::egui;
 use crate::apps::{self, AppEntry, Kind, Risk};
 use crate::theme::fmt_bytes;
 use crate::tweaks::{self, State, Tweak};
+use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::time::Duration;
 
-use crate::{cleaner, drivers, monitor, registry, startup, sys};
+use crate::{boot, cleaner, drivers, monitor, programs, registry, settings, startup, sys};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Dashboard,
     Settings,
     Apps,
+    Programs,
     Startup,
     Disk,
     Registry,
@@ -56,6 +59,15 @@ pub enum Cmd {
     Goto(Tab),
     StartupScan,
     StartupToggle(usize, bool),
+    // programs / sensors / boot
+    ProgScan,
+    ProgUninstall(usize),
+    LeftDelete,
+    LeftSelect(bool),
+    StoreRemove(usize),
+    InstallPawnio,
+    BootEnableLog,
+    BootReset,
 }
 
 /// Messages from background threads to the UI.
@@ -70,6 +82,11 @@ pub enum Msg {
     DrvOld(Vec<drivers::OldPkg>),
     Startup(Vec<startup::Entry>),
     Monitor(monitor::Update),
+    Programs(Vec<programs::Program>),
+    StoreApps(Vec<programs::StoreApp>),
+    Leftovers(String, Vec<programs::Leftover>),
+    Boot(Result<Vec<boot::Boot>, String>),
+    PawnIo(bool),
     Done,
 }
 
@@ -115,6 +132,23 @@ pub struct App {
     pub startup: Vec<startup::Entry>,
     pub startup_scanned: bool,
     pub startup_filter: String,
+    pub help_open: HashSet<String>,
+    pub open_cats: [bool; 5],
+    pub programs: Vec<programs::Program>,
+    pub prog_scanned: bool,
+    pub prog_filter: String,
+    pub prog_show_hidden: bool,
+    pub prog_quiet: bool,
+    pub prog_sort: u8,
+    pub store_apps: Vec<programs::StoreApp>,
+    pub leftovers: Vec<programs::Leftover>,
+    pub left_sel: Vec<bool>,
+    pub left_for: String,
+    pub boots: Vec<boot::Boot>,
+    pub boot_err: Option<String>,
+    pub boot_loaded: bool,
+    /// one-time offer to install the CPU-temperature driver
+    pub first_run_prompt: bool,
     // common
     pub log: Vec<String>,
     pub show_log: bool,
@@ -164,6 +198,24 @@ impl App {
             startup: Vec::new(),
             startup_scanned: false,
             startup_filter: String::new(),
+            help_open: HashSet::new(),
+            open_cats: [false, true, false, false, false],
+            programs: Vec::new(),
+            prog_scanned: false,
+            prog_filter: String::new(),
+            prog_show_hidden: false,
+            prog_quiet: false,
+            prog_sort: 0,
+            store_apps: Vec::new(),
+            leftovers: Vec::new(),
+            left_sel: Vec::new(),
+            left_for: String::new(),
+            boots: Vec::new(),
+            boot_err: None,
+            boot_loaded: false,
+            first_run_prompt: crate::sensors::helper_path().is_some()
+                && !sys::service_exists("PawnIO")
+                && settings::get("pawnio_prompt").as_deref() != Some("never"),
             log: Vec::new(),
             show_log: false,
             busy: false,
@@ -229,6 +281,27 @@ impl App {
                 }
                 Msg::Startup(v) => self.startup = v,
                 Msg::Monitor(u) => self.dash.apply(u),
+                Msg::Programs(v) => {
+                    self.programs = v;
+                    self.prog_scanned = true;
+                }
+                Msg::StoreApps(v) => self.store_apps = v,
+                Msg::Leftovers(name, v) => {
+                    self.left_sel = vec![true; v.len()];
+                    self.leftovers = v;
+                    self.left_for = name;
+                }
+                Msg::Boot(r) => {
+                    self.boot_loaded = true;
+                    match r {
+                        Ok(v) => {
+                            self.boots = v;
+                            self.boot_err = None;
+                        }
+                        Err(e) => self.boot_err = Some(e),
+                    }
+                }
+                Msg::PawnIo(b) => self.dash.pawnio = b,
                 Msg::Done => {
                     self.busy = false;
                     self.status.clear();
@@ -284,7 +357,7 @@ impl App {
     pub fn handle(&mut self, cmd: Cmd, ctx: &egui::Context, confirmed: bool) {
         if self.busy && !matches!(cmd, Cmd::Toggle(..) | Cmd::SelectSafe | Cmd::ClearSel | Cmd::DiskSelectSafe
             | Cmd::DiskSelect(_) | Cmd::RegSelect(_) | Cmd::DrvSelectUpdates(_)
-            | Cmd::Goto(_) | Cmd::StartupToggle(..)) {
+            | Cmd::Goto(_) | Cmd::StartupToggle(..) | Cmd::LeftSelect(_)) {
             self.log.push("Подождите, предыдущая операция ещё выполняется.".into());
             return;
         }
@@ -298,6 +371,8 @@ impl App {
                     let v = startup::scan();
                     let _ = tx.send(Msg::Log(format!("Автозагрузка: найдено записей - {}", v.len())));
                     let _ = tx.send(Msg::Startup(v));
+                    let _ = tx.send(Msg::Status("Читаю время загрузки Windows из журнала...".into()));
+                    let _ = tx.send(Msg::Boot(boot::read()));
                 });
             }
             Cmd::StartupToggle(i, on) => {
@@ -314,11 +389,140 @@ impl App {
                 match startup::set_enabled(&e, on) {
                     Ok(()) => {
                         self.startup[i].enabled = on;
+                        boot::log_change(on, &e.name);
                         let verb = if on { "Автозапуск включён" } else { "Автозапуск отключён" };
                         self.log.push(format!("{verb}: {}", e.name));
                     }
                     Err(err) => self.log.push(format!("Ошибка для «{}»: {err}", e.name)),
                 }
+            }
+            Cmd::ProgScan => {
+                self.prog_scanned = true;
+                self.spawn(ctx, |tx| {
+                    let _ = tx.send(Msg::Status("Читаю список установленных программ...".into()));
+                    let v = programs::scan();
+                    let _ = tx.send(Msg::Log(format!("Установленных программ найдено: {}", v.len())));
+                    let _ = tx.send(Msg::Programs(v));
+                    let _ = tx.send(Msg::Status("Ищу приложения из Microsoft Store...".into()));
+                    let _ = tx.send(Msg::StoreApps(programs::scan_store()));
+                });
+            }
+            Cmd::ProgUninstall(i) => {
+                let p = self.programs[i].clone();
+                if !confirmed {
+                    let text = format!(
+                        "Удалить «{}»?\n\nОткроется штатная программа удаления. Когда она закончит, LIVEPC найдёт оставшиеся \
+                         папки и записи реестра и предложит стереть их полностью.",
+                        p.name
+                    );
+                    self.ask(text, Cmd::ProgUninstall(i));
+                    return;
+                }
+                let quiet = self.prog_quiet;
+                self.spawn(ctx, move |tx| {
+                    let _ = tx.send(Msg::Status(format!("Удаляю: {} (завершите окно удаления, если оно появилось)", p.name)));
+                    let _ = tx.send(Msg::Log(format!("Удаляю: {}...", p.name)));
+                    match programs::uninstall(&p, quiet) {
+                        Ok(code) => {
+                            let _ = tx.send(Msg::Log(format!("  программа удаления завершилась (код {code})")));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Msg::Log(format!("  ошибка запуска: {e}")));
+                        }
+                    }
+                    // some uninstallers hand over to another process: wait until the entry disappears
+                    for _ in 0..60 {
+                        if !programs::still_installed(&p) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                    if programs::still_installed(&p) {
+                        let _ = tx.send(Msg::Log("  программа ещё в списке: удаление не завершено или отменено, остатки не ищем.".into()));
+                    } else {
+                        let left = programs::scan_leftovers(&p);
+                        let _ = tx.send(Msg::Log(format!("  найдено остатков: {}", left.len())));
+                        let _ = tx.send(Msg::Leftovers(p.name.clone(), left));
+                    }
+                    let _ = tx.send(Msg::Programs(programs::scan()));
+                });
+            }
+            Cmd::LeftSelect(v) => self.left_sel.iter_mut().for_each(|s| *s = v),
+            Cmd::LeftDelete => {
+                let list: Vec<programs::Leftover> = self
+                    .leftovers
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| self.left_sel[*i])
+                    .map(|(_, l)| l.clone())
+                    .collect();
+                if list.is_empty() {
+                    self.log.push("Ничего не выбрано.".into());
+                    return;
+                }
+                if !confirmed {
+                    self.ask(
+                        "Папки будут удалены навсегда (минуя корзину), записи реестра - с резервной копией. Продолжить?".into(),
+                        Cmd::LeftDelete,
+                    );
+                    return;
+                }
+                self.spawn(ctx, move |tx| {
+                    let _ = tx.send(Msg::Status("Удаляю остатки программы...".into()));
+                    for line in programs::delete_leftovers(&list) {
+                        let _ = tx.send(Msg::Log(line));
+                    }
+                    let _ = tx.send(Msg::Leftovers(String::new(), Vec::new()));
+                });
+            }
+            Cmd::StoreRemove(i) => {
+                let a = self.store_apps[i].clone();
+                if !confirmed {
+                    self.ask(format!("Удалить приложение «{}» для всех пользователей?", a.name), Cmd::StoreRemove(i));
+                    return;
+                }
+                self.spawn(ctx, move |tx| {
+                    let _ = tx.send(Msg::Status(format!("Удаляю: {}", a.name)));
+                    let _ = tx.send(Msg::Log(programs::remove_store(&a)));
+                    let _ = tx.send(Msg::StoreApps(programs::scan_store()));
+                });
+            }
+            Cmd::InstallPawnio => {
+                if !confirmed {
+                    self.ask(
+                        "PawnIO - подписанный open-source драйвер (pawnio.eu), через который утилиты вроде LibreHardwareMonitor \
+                         читают температуру процессора и материнской платы. Без него Windows температуру процессора не отдаёт.\n\n\
+                         Будет установлен драйвер уровня ядра: через winget или, если его нет, скачан официальный установщик автора с проверкой подписи. Ставьте, только если согласны с этим. После установки \
+                         перезапустите LIVEPC. Продолжить?"
+                            .into(),
+                        Cmd::InstallPawnio,
+                    );
+                    return;
+                }
+                self.spawn(ctx, |tx| {
+                    let _ = tx.send(Msg::Status("Устанавливаю драйвер PawnIO...".into()));
+                    for line in install_pawnio() {
+                        let _ = tx.send(Msg::Log(line));
+                    }
+                    let _ = tx.send(Msg::PawnIo(sys::service_exists("PawnIO")));
+                });
+            }
+            Cmd::BootEnableLog => {
+                self.spawn(ctx, |tx| {
+                    match boot::enable_logging() {
+                        Ok(()) => {
+                            let _ = tx.send(Msg::Log("Журнал времени загрузки включён: данные появятся после следующей перезагрузки.".into()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Msg::Log(format!("Не удалось включить журнал: {e}")));
+                        }
+                    }
+                    let _ = tx.send(Msg::Boot(boot::read()));
+                });
+            }
+            Cmd::BootReset => {
+                boot::reset_baseline();
+                self.log.push("Отсчёт для сравнения времени загрузки сброшен.".into());
             }
             // ---------------------------------------------------- settings
             Cmd::Toggle(i, on) => {
@@ -690,4 +894,59 @@ fn scan_driver_updates(tx: &Sender<Msg>) {
 pub fn request_apps_refresh(app: &mut App, ctx: &egui::Context) {
     app.need_apps_refresh = false;
     app.spawn(ctx, |tx| refresh_installed(tx));
+}
+
+/// Installs the signed PawnIO driver: winget first; if that fails, the official installer is downloaded
+/// from the author's GitHub release, its Authenticode signature is verified, and it is run silently.
+fn install_pawnio() -> Vec<String> {
+    let mut lines = Vec::new();
+
+    lines.push("  пробую winget: namazso.PawnIO".into());
+    let ok = sys::run(
+        "winget.exe",
+        &["install", "--id", "namazso.PawnIO", "-e", "--silent", "--accept-package-agreements", "--accept-source-agreements"],
+    )
+    .is_ok();
+    if ok && sys::service_exists("PawnIO") {
+        lines.push("  PawnIO установлен. Перезапустите LIVEPC, чтобы температуры появились.".into());
+        return lines;
+    }
+
+    lines.push("  winget недоступен или не справился. Скачиваю официальный установщик и проверяю подпись...".into());
+    const SCRIPT: &str = r#"
+$ErrorActionPreference = 'Stop'
+try {
+  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+  $f = Join-Path $env:TEMP 'PawnIO_setup.exe'
+  Invoke-WebRequest -Uri 'https://github.com/namazso/PawnIO.Setup/releases/download/2.2.0/PawnIO_setup.exe' -OutFile $f -UseBasicParsing
+  $sig = Get-AuthenticodeSignature $f
+  if ($sig.Status -ne 'Valid' -or ([string]$sig.SignerCertificate.Subject) -notmatch 'namazso') { throw 'подпись установщика не совпала, установка отменена' }
+  'SIGNED ' + [string]$sig.SignerCertificate.Subject
+  $p = Start-Process -FilePath $f -ArgumentList '-install', '-silent' -Wait -PassThru
+  'EXIT ' + [string]$p.ExitCode
+} catch { 'ERR ' + $_.Exception.Message }
+"#;
+    match sys::ps(SCRIPT) {
+        Ok(out) => {
+            let mut exit_ok = false;
+            for l in out.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                if let Some(r) = l.strip_prefix("ERR ") {
+                    lines.push(format!("  ошибка: {r}"));
+                } else if let Some(r) = l.strip_prefix("SIGNED ") {
+                    lines.push(format!("  подпись проверена: {r}"));
+                } else if let Some(r) = l.strip_prefix("EXIT ") {
+                    exit_ok = r.trim() == "0";
+                }
+            }
+            if exit_ok && sys::service_exists("PawnIO") {
+                lines.push("  PawnIO установлен. Перезапустите LIVEPC, чтобы температуры появились.".into());
+                return lines;
+            }
+        }
+        Err(e) => lines.push(format!("  ошибка запуска PowerShell: {e}")),
+    }
+
+    lines.push("  Автоустановка не удалась. Открываю официальный сайт pawnio.eu, скачайте установщик оттуда.".into());
+    let _ = sys::run("cmd.exe", &["/C", "start", "", "https://pawnio.eu"]);
+    lines
 }

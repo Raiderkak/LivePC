@@ -2,11 +2,14 @@
 
 use eframe::egui::{self, RichText};
 
+use std::collections::HashSet;
+
 use crate::app::{App, Cmd};
 use crate::apps::Risk;
+use crate::help;
 use crate::registry;
 use crate::theme::*;
-use crate::tweaks::{State, Tweak, CAT_COMPONENTS};
+use crate::tweaks::{Action, State, Tweak, CAT_COMPONENTS};
 
 type Out<'a> = &'a mut Option<Cmd>;
 
@@ -28,9 +31,10 @@ impl App {
     pub fn page_settings(&mut self, ui: &mut egui::Ui, cmd: Out) {
         page_header(
             ui,
-            "Настройки приватности",
+            "Службы и приватность",
             "Отключение телеметрии, рекламы, ИИ-функций и лишних служб. Каждое действие можно откатить.",
         );
+        intro_card(ui, "intro_services", help::INTRO_SERVICES);
         ui.horizontal_wrapped(|ui| {
             if primary_button(ui, "Применить рекомендуемое").clicked() {
                 *cmd = Some(Cmd::ApplyRecommended);
@@ -45,17 +49,18 @@ impl App {
                 *cmd = Some(Cmd::Refresh);
             }
         });
-        draw_tweaks(ui, &self.tweaks, &self.states, |t| t.category != CAT_COMPONENTS, cmd);
+        draw_tweaks(ui, &self.tweaks, &self.states, &mut self.help_open, |t| t.category != CAT_COMPONENTS, cmd);
     }
 
     // ================================================================ apps
     pub fn page_apps(&mut self, ui: &mut egui::Ui, cmd: Out) {
         page_header(
             ui,
-            "Приложения и компоненты",
+            "Приложения Windows",
             "Удаление предустановленных приложений Windows и отключение встроенных компонентов.",
         );
-        draw_tweaks(ui, &self.tweaks, &self.states, |t| t.category == CAT_COMPONENTS, cmd);
+        intro_card(ui, "intro_winapps", help::INTRO_WINAPPS);
+        draw_tweaks(ui, &self.tweaks, &self.states, &mut self.help_open, |t| t.category == CAT_COMPONENTS, cmd);
 
         section_title(ui, "Приложения Windows");
         card(ui, |ui| {
@@ -86,6 +91,9 @@ impl App {
             let a = &self.apps[i];
             if a.group != last_group {
                 section_title(ui, a.group);
+                if let Some(t) = help::app_group(a.group) {
+                    desc_label(ui, t);
+                }
                 last_group = a.group;
             }
             let installed = self.installed[i];
@@ -122,6 +130,7 @@ impl App {
             "Временные файлы, кэши и остатки обновлений. Документы, загрузки, пароли и закладки не затрагиваются.",
         );
 
+        intro_card(ui, "intro_disk", help::INTRO_DISK);
         let total: u64 = self
             .disk_items
             .iter()
@@ -175,8 +184,16 @@ impl App {
                             if it.caution {
                                 chip(ui, "необратимо", ORANGE);
                             }
+                            if help::disk(it.title).is_some() {
+                                help_button(ui, &mut self.help_open, it.title);
+                            }
                         });
                         desc_label(ui, it.desc);
+                        if self.help_open.contains(it.title) {
+                            if let Some(h) = help::disk(it.title) {
+                                help_box(ui, h);
+                            }
+                        }
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let (text, color) = match (self.disk_scanned, self.disk_stats[i]) {
@@ -209,6 +226,7 @@ impl App {
             "Консервативный поиск битых записей: показываем только то, что точно указывает на несуществующий файл.",
         );
 
+        intro_card(ui, "intro_registry", help::INTRO_REGISTRY);
         card(ui, |ui| {
             ui.label(RichText::new("Честно о пользе").strong().color(ORANGE));
             desc_label(
@@ -277,6 +295,9 @@ impl App {
                     .id_source(cat)
                     .default_open(idxs.len() <= 30)
                     .show(ui, |ui| {
+                        if let Some(t) = help::registry(cat) {
+                            desc_label(ui, t);
+                        }
                         for &i in &idxs {
                             ui.horizontal(|ui| {
                                 ui.checkbox(&mut self.reg_sel[i], "");
@@ -300,6 +321,7 @@ impl App {
             "Обновления только из официального Центра обновления Windows. Старые версии удаляются с бэкапом.",
         );
 
+        intro_card(ui, "intro_drivers", help::INTRO_DRIVERS);
         // ---- update card
         card(ui, |ui| {
             ui.horizontal(|ui| {
@@ -470,10 +492,33 @@ impl App {
 
 // ==================================================================== tweak cards
 
+/// Text next to the switch: tells whether the Windows feature / service itself is running.
+fn state_label(t: &Tweak, st: State) -> (&'static str, egui::Color32) {
+    let svc = t.actions.iter().any(|a| matches!(a, Action::Service { .. }));
+    let task = t.actions.iter().any(|a| matches!(a, Action::Task { .. }));
+    let reg = t.actions.iter().any(|a| matches!(a, Action::Reg { .. }));
+    let (off, on) = if svc && !task && !reg {
+        ("Служба отключена", "Служба работает")
+    } else if task && !svc && !reg {
+        ("Задачи отключены", "Задачи работают")
+    } else if reg && !svc && !task {
+        ("Функция отключена", "Функция работает")
+    } else {
+        ("Отключено", "Работает")
+    };
+    match st {
+        State::Applied => (off, GREEN),
+        State::NotApplied => (on, WEAK),
+        State::Partial => ("Частично", ACCENT),
+        State::Unavailable => ("Нет в системе", WEAK),
+    }
+}
+
 pub fn draw_tweaks(
     ui: &mut egui::Ui,
     tweaks: &[Tweak],
     states: &[State],
+    open: &mut HashSet<String>,
     filter: impl Fn(&Tweak) -> bool,
     cmd: Out,
 ) {
@@ -491,13 +536,18 @@ pub fn draw_tweaks(
                 let t = &tweaks[i];
                 let st = states[i];
                 ui.horizontal(|ui| {
-                    let mut on = st == State::Applied;
-                    let resp = ui
-                        .add_enabled_ui(st != State::Unavailable, |ui| toggle_ui(ui, &mut on))
-                        .inner;
-                    if resp.changed() {
-                        *cmd = Some(Cmd::Toggle(i, on));
-                    }
+                    ui.vertical(|ui| {
+                        ui.set_width(118.0);
+                        let mut on = st == State::Applied;
+                        let resp = ui
+                            .add_enabled_ui(st != State::Unavailable, |ui| toggle_ui(ui, &mut on))
+                            .inner;
+                        if resp.changed() {
+                            *cmd = Some(Cmd::Toggle(i, on));
+                        }
+                        let (txt, col) = state_label(t, st);
+                        ui.label(RichText::new(txt).size(11.5).color(col));
+                    });
                     ui.vertical(|ui| {
                         ui.set_max_width(ui.available_width());
                         ui.horizontal_wrapped(|ui| {
@@ -505,13 +555,16 @@ pub fn draw_tweaks(
                             if t.risky {
                                 chip(ui, "осторожно", ORANGE);
                             }
-                            match st {
-                                State::Partial => chip(ui, "частично", ACCENT),
-                                State::Unavailable => chip(ui, "нет в этой системе", WEAK),
-                                _ => {}
+                            if help::tweak(t.name).is_some() {
+                                help_button(ui, open, t.name);
                             }
                         });
                         desc_label(ui, t.desc);
+                        if open.contains(t.name) {
+                            if let Some(h) = help::tweak(t.name) {
+                                help_box(ui, h);
+                            }
+                        }
                     });
                 });
                 if n + 1 < idxs.len() {
