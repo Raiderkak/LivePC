@@ -19,7 +19,6 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # Создаем релиз, автоматически генерируя примечания на основе коммитов
           gh release create ${{ github.ref_name }} \
-            --generate-notes \
+            --notes-file RELEASE_NOTES.md \
             --title "Release ${{ github.ref_name }}"
