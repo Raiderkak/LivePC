@@ -303,6 +303,9 @@ pub fn clean(issues: &[Issue]) -> Result<Report, String> {
             Err(e) => rep.failed.push(format!("{}: {e}", i.title)),
         }
     }
+    if rep.deleted > 0 {
+        crate::history::log("registry", &format!("Чистка реестра: удалено записей {}", rep.deleted), &rep.backup_dir);
+    }
     Ok(rep)
 }
 
@@ -328,4 +331,18 @@ pub fn restore_latest() -> Result<(usize, String), String> {
         }
     }
     Ok((n, latest.display().to_string()))
+}
+
+/// Re-imports every .reg file of one specific backup folder.
+pub fn restore_dir(dir: &str) -> Result<usize, String> {
+    let mut n = 0;
+    for f in fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
+        let p = f.path();
+        if p.extension().map(|x| x == "reg").unwrap_or(false) {
+            let path = p.to_string_lossy().to_string();
+            sys::run("reg.exe", &["import", &path])?;
+            n += 1;
+        }
+    }
+    Ok(n)
 }

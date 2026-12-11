@@ -35,6 +35,22 @@ pub const ORDER: [Source; 7] = [
 ];
 
 impl Source {
+    pub fn id(self) -> &'static str {
+        match self {
+            Source::RunHkcu => "run_hkcu",
+            Source::RunHklm => "run_hklm",
+            Source::RunHklm32 => "run_hklm32",
+            Source::FolderUser => "folder_user",
+            Source::FolderAll => "folder_all",
+            Source::Task => "task",
+            Source::Service => "service",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Option<Source> {
+        ORDER.iter().copied().find(|x| x.id() == s)
+    }
+
     pub fn title(self) -> &'static str {
         match self {
             Source::RunHkcu => "Реестр: текущий пользователь",

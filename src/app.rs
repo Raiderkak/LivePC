@@ -12,7 +12,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::{boot, cleaner, drivers, monitor, programs, registry, settings, startup, sys};
+use crate::tools::{ToolCmd, ToolMsg, ToolsState};
+use crate::{boot, cleaner, drivers, history, monitor, programs, registry, settings, startup, sys};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -22,6 +23,14 @@ pub enum Tab {
     Programs,
     Startup,
     DriverList,
+    Game,
+    Processes,
+    Analyzer,
+    Updates,
+    Health,
+    Security,
+    History,
+    AppSettings,
     Disk,
     Registry,
     Drivers,
@@ -73,6 +82,7 @@ pub enum Cmd {
     InstallPawnio,
     BootEnableLog,
     BootReset,
+    Tool(ToolCmd),
 }
 
 /// Messages from background threads to the UI.
@@ -93,6 +103,7 @@ pub enum Msg {
     Boot(Result<Vec<boot::Boot>, String>),
     PawnIo(bool),
     UninstallFailed(programs::Program),
+    Tool(ToolMsg),
     Done,
 }
 
@@ -139,7 +150,7 @@ pub struct App {
     pub startup_scanned: bool,
     pub startup_filter: String,
     pub help_open: HashSet<String>,
-    pub open_cats: [bool; 5],
+    pub open_cats: [bool; 6],
     pub programs: Vec<programs::Program>,
     pub prog_scanned: bool,
     pub prog_filter: String,
@@ -156,6 +167,7 @@ pub struct App {
     pub drv_list_requested: bool,
     /// program whose normal uninstall failed: offers "force remove"
     pub failed_prog: Option<programs::Program>,
+    pub tools: ToolsState,
     /// one-time offer to install the CPU-temperature driver
     pub first_run_prompt: bool,
     // common
@@ -208,7 +220,7 @@ impl App {
             startup_scanned: false,
             startup_filter: String::new(),
             help_open: HashSet::new(),
-            open_cats: [false, true, false, false, false],
+            open_cats: [false, true, false, false, false, false],
             programs: Vec::new(),
             prog_scanned: false,
             prog_filter: String::new(),
@@ -224,6 +236,7 @@ impl App {
             boot_loaded: false,
             drv_list_requested: false,
             failed_prog: None,
+            tools: ToolsState::new(),
             first_run_prompt: crate::sensors::helper_path().is_some()
                 && !sys::service_exists("PawnIO")
                 && settings::get("pawnio_prompt").as_deref() != Some("never"),
@@ -302,6 +315,7 @@ impl App {
                     self.prog_scanned = true;
                 }
                 Msg::UninstallFailed(p) => self.failed_prog = Some(p),
+                Msg::Tool(m) => self.tools.apply(m),
                 Msg::StoreApps(v) => self.store_apps = v,
                 Msg::Leftovers(name, v) => {
                     self.left_sel = vec![true; v.len()];
@@ -327,7 +341,7 @@ impl App {
         }
     }
 
-    fn set(&mut self, i: usize, on: bool) {
+    pub fn set(&mut self, i: usize, on: bool) {
         let (name, errs) = {
             let t = &self.tweaks[i];
             (t.name, if on { t.apply() } else { t.revert() })
@@ -335,6 +349,7 @@ impl App {
         if errs.is_empty() {
             let verb = if on { "Включено" } else { "Возвращено по умолчанию" };
             self.log.push(format!("{verb}: {name}"));
+            history::log("tweak", &format!("{verb}: {name}"), &format!("{name}{}{}", history::SEP, if on { 1 } else { 0 }));
         } else {
             self.log.push(format!("Ошибки при «{name}»:"));
             for e in errs {
@@ -367,7 +382,7 @@ impl App {
             .collect()
     }
 
-    fn ask(&mut self, text: String, cmd: Cmd) {
+    pub fn ask(&mut self, text: String, cmd: Cmd) {
         self.confirm = Some((text, cmd));
     }
 
@@ -397,18 +412,21 @@ impl App {
                 let _ = tx.send(Msg::Log(line));
             }
             let _ = tx.send(Msg::Log("Принудительное удаление завершено.".into()));
+            history::log("info", &format!("Принудительно удалена программа: {}", p.name), "");
             let _ = tx.send(Msg::Programs(programs::scan()));
         });
     }
 
     pub fn handle(&mut self, cmd: Cmd, ctx: &egui::Context, confirmed: bool) {
-        if self.busy && !matches!(cmd, Cmd::Toggle(..) | Cmd::SelectSafe | Cmd::ClearSel | Cmd::DiskSelectSafe
+        if self.busy && !matches!(&cmd, Cmd::Tool(t) if t.ui_only()) && !matches!(cmd, Cmd::Toggle(..) | Cmd::SelectSafe | Cmd::ClearSel | Cmd::DiskSelectSafe
             | Cmd::DiskSelect(_) | Cmd::RegSelect(_) | Cmd::DrvSelectUpdates(_)
             | Cmd::Goto(_) | Cmd::StartupToggle(..) | Cmd::LeftSelect(_) | Cmd::DismissFailed) {
             self.log.push("Подождите, предыдущая операция ещё выполняется.".into());
             return;
         }
         match cmd {
+            // ---------------------------------------------------- extra tools
+            Cmd::Tool(t) => self.handle_tool(t, ctx, confirmed),
             // ---------------------------------------------------- dashboard / startup
             Cmd::Goto(tab) => self.tab = tab,
             Cmd::StartupScan => {
@@ -439,6 +457,11 @@ impl App {
                         boot::log_change(on, &e.name);
                         let verb = if on { "Автозапуск включён" } else { "Автозапуск отключён" };
                         self.log.push(format!("{verb}: {}", e.name));
+                        history::log(
+                            "startup",
+                            &format!("{verb}: {}", e.name),
+                            &format!("{}{}{}{}{}", e.source.id(), history::SEP, e.key, history::SEP, if on { 1 } else { 0 }),
+                        );
                     }
                     Err(err) => self.log.push(format!("Ошибка для «{}»: {err}", e.name)),
                 }
@@ -469,6 +492,7 @@ impl App {
                 self.spawn(ctx, move |tx| {
                     let _ = tx.send(Msg::Status(format!("Удаляю: {} (завершите окно удаления, если оно появилось)", p.name)));
                     let _ = tx.send(Msg::Log(format!("Удаляю: {}...", p.name)));
+                    history::log("info", &format!("Запущено удаление программы: {}", p.name), "");
                     match programs::uninstall(&p, quiet) {
                         Ok(code) => {
                             let _ = tx.send(Msg::Log(format!("  программа удаления завершилась (код {code})")));
@@ -655,6 +679,7 @@ impl App {
                     for j in jobs {
                         let _ = tx.send(Msg::Status(format!("Удаляю: {}", j.title)));
                         let _ = tx.send(Msg::Log(format!("Удаляю: {}...", j.title)));
+                        history::log("info", &format!("Удалено приложение Windows: {}", j.title), "");
                         for line in apps::remove_entry(j.kind, j.patterns, from_image) {
                             let _ = tx.send(Msg::Log(line));
                         }
@@ -740,6 +765,7 @@ impl App {
                         let _ = tx.send(Msg::DiskStat(i, cleaner::scan(&it)));
                     }
                     let _ = tx.send(Msg::Log(format!("Итого освобождено: {}", fmt_bytes(total))));
+                    history::log("info", &format!("Очистка диска: освобождено {}", fmt_bytes(total)), "");
                 });
             }
             // ---------------------------------------------------- registry
@@ -857,6 +883,7 @@ impl App {
                         }
                     }
                     let _ = tx.send(Msg::Status("Скачиваю и устанавливаю драйверы (может занять несколько минут)...".into()));
+                    history::log("info", "Установка обновлений драйверов", "");
                     for line in drivers::install(&ids) {
                         let _ = tx.send(Msg::Log(line));
                     }

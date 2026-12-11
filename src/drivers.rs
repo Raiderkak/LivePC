@@ -252,6 +252,7 @@ pub fn find_old() -> Result<Vec<OldPkg>, String> {
 pub fn delete_old(pkgs: &[OldPkg]) -> Vec<String> {
     let backup_root = format!(r"{}\LIVEPC\DriverBackup\drv-{}", sys::program_data(), sys::unix_secs());
     let mut lines = vec![format!("  бэкап удаляемых пакетов: {backup_root}")];
+    let mut removed = 0usize;
     for p in pkgs {
         let name = p.published.replace(['\\', '/', '"'], "");
         let dest = format!(r"{backup_root}\{}", name.replace('.', "_"));
@@ -264,9 +265,15 @@ pub fn delete_old(pkgs: &[OldPkg]) -> Vec<String> {
             continue;
         }
         match sys::run("pnputil.exe", &["/delete-driver", &name]) {
-            Ok(_) => lines.push(format!("  удалён: {name} ({} {})", p.provider, p.version)),
+            Ok(_) => {
+                removed += 1;
+                lines.push(format!("  удалён: {name} ({} {})", p.provider, p.version));
+            }
             Err(_) => lines.push(format!("  {name}: Windows отказалась удалять (драйвер используется) - оставлен")),
         }
+    }
+    if removed > 0 {
+        crate::history::log("drivers", &format!("Удалены старые драйверы: {removed}"), &backup_root);
     }
     lines
 }

@@ -40,6 +40,11 @@ Add screenshots to the /docs folder and uncomment:
 | 📦 **Programs** | Installed programs (including hidden components), uninstall **with leftover cleanup**, and a **force remove** for stubborn apps that won't uninstall. Microsoft Store apps from other publishers too. |
 | 🪟 **Windows apps** | Remove pre-installed apps (Xbox, News, Weather, Teams, Clipchamp …) and switch off built-in components (Defender, SmartScreen, OneDrive sync, Edge background mode). |
 | 🔌 **Drivers** | Find and install driver updates through the **official Windows Update** channel, scan and remove old driver versions (each one is backed up first), browse installed drivers and problem devices. |
+| 🗃️ **Disk analyzer** | Folder sizes with drill-down, the 60 biggest files, and a duplicate finder (verified byte by byte; deleted copies go to the Recycle Bin). |
+| 🔄 **Program updates** | Outdated apps and one-click updates through the official `winget`. |
+| 🎮 **Game mode** | High-performance power plan, Game DVR off, chosen services paused — and everything is restored afterwards. |
+| 🩺 **Health & security** | Drive wear / temperature / errors, laptop battery wear, `sfc` and `DISM`, and a protection checkup (Defender, firewall, UAC, BitLocker, RDP, SMBv1, Secure Boot, TPM). |
+| ⚙️ **Processes, journal, schedule** | Process list with "lower priority" / "end task", a **change journal with undo**, weekly auto-clean, start with Windows, and an exportable PC report. |
 | 💡 **Explains everything** | A **"?"** button next to each item says in plain words what it is, what changes, and whether you should enable it. Every tab starts with a short "how to use this" card. |
 
 ## 🔒 Designed to be safe
